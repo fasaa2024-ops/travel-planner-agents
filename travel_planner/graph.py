@@ -124,7 +124,7 @@ def build_final_plan(state: PlannerState) -> dict:
     if is_over:
         msg = f"⚠️ Your total (${total:.2f}) is ${overage:.2f} over budget. However, we prioritized the highly-rated {selected_hotel.name} and the direct {selected_flight.airline} flight. You can swap to cheaper options to save money."
     else:
-        msg = f"✅ Great news! You're ${-overage:.2f} under budget. Splurge on a souvenir!"
+        msg = f" Great news! You're ${-overage:.2f} under budget. Splurge on a souvenir!"
         
     budget_analysis = BudgetAnalysis(
         flight_allocation=state["flight_budget"],
