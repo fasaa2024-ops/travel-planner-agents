@@ -1,16 +1,61 @@
+import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
-import hashlib
+import sys
 from datetime import datetime
+from urllib.parse import quote
 
 import pandas as pd
 import streamlit as st
 
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
 from graph import create_travel_graph
 from models import UserPreferences, Preference
-from travel_features import get_exchange_rate, get_weather_snapshot
+try:
+    from travel_features import (
+        analyze_review_sentiment,
+        build_admin_dashboard_summary,
+        build_collaboration_summary,
+        build_local_guide,
+        build_mood_board_prompt,
+        build_packing_list,
+        build_payment_checkout_summary,
+        build_social_share_message,
+        get_exchange_rate,
+        get_weather_context,
+        get_weather_snapshot,
+        optimize_activity_order,
+        parse_nlp_trip_request,
+    )
+except ImportError:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "travel_features",
+        os.path.join(ROOT_DIR, "travel_features.py"),
+    )
+    travel_features = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(travel_features)
+
+    analyze_review_sentiment = travel_features.analyze_review_sentiment
+    build_admin_dashboard_summary = travel_features.build_admin_dashboard_summary
+    build_collaboration_summary = travel_features.build_collaboration_summary
+    build_local_guide = travel_features.build_local_guide
+    build_mood_board_prompt = travel_features.build_mood_board_prompt
+    build_packing_list = travel_features.build_packing_list
+    build_payment_checkout_summary = travel_features.build_payment_checkout_summary
+    build_social_share_message = travel_features.build_social_share_message
+    get_exchange_rate = travel_features.get_exchange_rate
+    get_weather_context = travel_features.get_weather_context
+    get_weather_snapshot = travel_features.get_weather_snapshot
+    optimize_activity_order = travel_features.optimize_activity_order
+    parse_nlp_trip_request = travel_features.parse_nlp_trip_request
 
 try:
     from reportlab.lib import colors
@@ -163,6 +208,12 @@ DESTINATION_COORDINATES = {
 }
 
 
+def ensure_column(conn: sqlite3.Connection, table_name: str, column_name: str, definition: str) -> None:
+    existing_columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table_name})")}
+    if column_name not in existing_columns:
+        conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}")
+
+
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     conn.execute(
@@ -183,8 +234,10 @@ def init_db():
         )
         """
     )
+    ensure_column(conn, "trip_history", "booking_status", "TEXT DEFAULT 'pending'")
+    ensure_column(conn, "trip_history", "payment_method", "TEXT")
+    ensure_column(conn, "trip_history", "booking_reference", "TEXT")
     conn.commit()
-    # Create users table for persistent sign-up/sign-in
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS users (
@@ -196,14 +249,25 @@ def init_db():
         )
         """
     )
-    # Ensure demo user exists
+    ensure_column(conn, "users", "role", "TEXT NOT NULL DEFAULT 'member'")
+    conn.commit()
+
     demo_email = "demo@travelplanner.com"
     cur = conn.execute("SELECT id FROM users WHERE lower(email)=?", (demo_email,))
     if not cur.fetchone():
         demo_hash = hashlib.sha256("Travel@2026".encode("utf-8")).hexdigest()
         conn.execute(
-            "INSERT INTO users (name, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
-            ("Demo Traveler", demo_email, demo_hash, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+            "INSERT INTO users (name, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)",
+            ("Demo Traveler", demo_email, demo_hash, "member", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+
+    admin_email = "admin@travelplanner.com"
+    cur = conn.execute("SELECT id FROM users WHERE lower(email)=?", (admin_email,))
+    if not cur.fetchone():
+        admin_hash = hashlib.sha256("Admin@2026".encode("utf-8")).hexdigest()
+        conn.execute(
+            "INSERT INTO users (name, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)",
+            ("Admin User", admin_email, admin_hash, "admin", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
         )
     conn.commit()
     conn.close()
@@ -215,46 +279,31 @@ def format_currency(amount: float, currency: str) -> str:
     return f"{currency} {converted:,.2f}"
 
 
-def generate_packing_list(destination: str, start_date: datetime, end_date: datetime, travelers: int) -> list[str]:
-    days = max(1, (end_date - start_date).days + 1)
-    month = start_date.month
-    if month in [6, 7, 8]:
-        season = "summer"
-    elif month in [12, 1, 2]:
-        season = "winter"
-    else:
-        season = "mild"
-
-    essentials = [
-        "Travel documents",
-        "Phone charger",
-        "Toiletries",
-        f"{days} days of clothing",
-        "Comfortable walking shoes",
-    ]
-
-    if destination in {"Dubai", "Santorini", "Cape Town"} or season == "summer":
-        essentials.extend(["Light clothing", "Sunglasses", "Swimwear"])
-    elif destination in {"Tokyo", "Paris", "New York"} or season == "winter":
-        essentials.extend(["Layered clothing", "Compact umbrella", "Light jacket"])
-    else:
-        essentials.extend(["Light layers", "Water bottle"])
-
-    if travelers > 1:
-        essentials.append("Shared travel adapter")
-
-    return essentials
+def generate_packing_list(destination: str, start_date: datetime, end_date: datetime, travelers: int, temperature_c: float | None = None, weather_condition: str | None = None) -> list[str]:
+    return build_packing_list(destination, start_date, end_date, travelers, temperature_c=temperature_c, weather_condition=weather_condition)
 
 
-def save_trip_to_history(itinerary, user_name: str, departure_city: str, start_date: str, end_date: str, budget: float, travelers: int, display_currency: str):
+def save_trip_to_history(
+    itinerary,
+    user_name: str,
+    departure_city: str,
+    start_date: str,
+    end_date: str,
+    budget: float,
+    travelers: int,
+    display_currency: str,
+    booking_status: str = "pending",
+    payment_method: str | None = None,
+    booking_reference: str | None = None,
+):
     init_db()
     conn = sqlite3.connect(DB_PATH)
     summary = f"{departure_city} to {itinerary.user_prefs.destination} • {itinerary.selected_hotel.name}"
     conn.execute(
         """
         INSERT INTO trip_history (
-            user_name, departure_city, destination, start_date, end_date, budget, travelers, total_cost, display_currency, summary, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            user_name, departure_city, destination, start_date, end_date, budget, travelers, total_cost, display_currency, summary, booking_status, payment_method, booking_reference, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             user_name,
@@ -267,9 +316,28 @@ def save_trip_to_history(itinerary, user_name: str, departure_city: str, start_d
             itinerary.total_cost,
             display_currency,
             summary,
+            booking_status,
+            payment_method,
+            booking_reference,
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         ),
     )
+    conn.commit()
+    conn.close()
+
+
+def update_trip_booking(user_name: str, booking_status: str, payment_method: str, booking_reference: str) -> None:
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    row = conn.execute(
+        "SELECT id FROM trip_history WHERE user_name=? ORDER BY id DESC LIMIT 1",
+        (user_name,),
+    ).fetchone()
+    if row:
+        conn.execute(
+            "UPDATE trip_history SET booking_status=?, payment_method=?, booking_reference=? WHERE id=?",
+            (booking_status, payment_method, booking_reference, row[0]),
+        )
     conn.commit()
     conn.close()
 
@@ -279,6 +347,15 @@ def load_trip_history() -> list[dict]:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     rows = conn.execute("SELECT * FROM trip_history ORDER BY created_at DESC").fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
+
+
+def load_users() -> list[dict]:
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("SELECT name, email, role FROM users ORDER BY created_at DESC").fetchall()
     conn.close()
     return [dict(row) for row in rows]
 
@@ -359,6 +436,14 @@ def initialize_session_state():
         st.session_state.display_currency = "USD"
     if "history_snapshot" not in st.session_state:
         st.session_state.history_snapshot = None
+    if "user_role" not in st.session_state:
+        st.session_state.user_role = "guest"
+    if "payment_summary" not in st.session_state:
+        st.session_state.payment_summary = None
+    if "payment_method" not in st.session_state:
+        st.session_state.payment_method = "Card"
+    if "checkout_step" not in st.session_state:
+        st.session_state.checkout_step = "plan"
     init_db()
 
 
@@ -378,6 +463,7 @@ def authenticate(email: str, password: str) -> bool:
         if stored_hash == attempt_hash:
             st.session_state.authenticated = True
             st.session_state.user_name = row["name"]
+            st.session_state.user_role = row.get("role", "member")
             st.session_state.auth_error = None
             st.session_state.auth_mode = "signin"
             return True
@@ -415,6 +501,7 @@ def register_user(name: str, email: str, password: str) -> bool:
 
     st.session_state.authenticated = True
     st.session_state.user_name = cleaned_name
+    st.session_state.user_role = "member"
     st.session_state.auth_error = None
     st.session_state.auth_mode = "signin"
     return True
@@ -423,9 +510,12 @@ def register_user(name: str, email: str, password: str) -> bool:
 def logout():
     st.session_state.authenticated = False
     st.session_state.user_name = "Guest"
+    st.session_state.user_role = "guest"
     st.session_state.itinerary = None
     st.session_state.auth_error = None
     st.session_state.auth_mode = "signin"
+    st.session_state.payment_summary = None
+    st.session_state.checkout_step = "plan"
 
 
 def render_login_page():
@@ -458,6 +548,7 @@ def render_login_page():
             """
         )
         st.info("Demo access is available with demo@travelplanner.com and Travel@2026")
+        st.info("Admin access is available with admin@travelplanner.com and Admin@2026")
 
     with right_col:
         st.markdown("<div class='auth-card'>", unsafe_allow_html=True)
@@ -525,15 +616,42 @@ def render_planner():
         st.markdown("---")
         st.markdown("### Trip Details")
 
+        st.markdown("#### Quick request")
+        nlp_request = st.text_area(
+            "Describe your ideal trip",
+            placeholder="I want a beach vacation for $3000 to Santorini with luxury vibes",
+            help="Try a natural-language request such as 'I want a beach vacation for $3000'",
+        )
+        if st.button("Use request", key="apply_nlp_request", use_container_width=True):
+            parsed = parse_nlp_trip_request(nlp_request)
+            st.session_state.smart_request = parsed
+            if parsed.get("budget"):
+                st.session_state.smart_budget = parsed["budget"]
+            if parsed.get("destination"):
+                st.session_state.smart_destination = parsed["destination"]
+            if parsed.get("styles"):
+                st.session_state.smart_styles = parsed["styles"]
+            st.success("Your request was interpreted. You can adjust the choices below or plan immediately.")
+
+        if st.session_state.get("smart_request"):
+            parsed = st.session_state.smart_request
+            st.caption(
+                f"Detected: budget {parsed.get('budget') or 'n/a'}, destination {parsed.get('destination') or 'n/a'}, styles {', '.join(parsed.get('styles') or []) or 'n/a'}"
+            )
+
         departure_city = st.selectbox(
             "Departure City",
             ["London", "New York", "Dubai", "Singapore", "Lagos", "Toronto"],
             help="Choose where your trip begins",
         )
 
+        destination_options = ["Paris", "Tokyo", "New York", "Dubai", "Santorini", "Cape Town"]
+        default_destination = st.session_state.get("smart_destination") or "Paris"
+        destination_index = destination_options.index(default_destination) if default_destination in destination_options else 0
         destination = st.selectbox(
             "Destination",
-            ["Paris", "Tokyo", "New York", "Dubai", "Santorini", "Cape Town"],
+            destination_options,
+            index=destination_index,
             help="Choose your dream destination",
         )
 
@@ -551,11 +669,15 @@ def render_planner():
                 help="When does your trip end?",
             )
 
+        default_budget = st.session_state.get("smart_budget", 2000)
+        if isinstance(default_budget, float):
+            default_budget = int(round(default_budget))
+
         budget = st.number_input(
             "Total Budget (USD)",
             min_value=100,
             max_value=10000,
-            value=2000,
+            value=default_budget,
             step=100,
             help="Enter your total budget in USD",
         )
@@ -588,10 +710,15 @@ def render_planner():
             "Foodie": "Culinary experiences",
         }
 
+        requested_styles = [
+            style
+            for style in style_options.keys()
+            if style in st.session_state.get("smart_request", {}).get("styles", [])
+        ]
         selected_styles = st.multiselect(
             "Select your travel style(s)",
             options=list(style_options.keys()),
-            default=["Moderate"],
+            default=requested_styles or ["Moderate"],
             help="Choose one or more travel styles",
         )
 
@@ -719,6 +846,121 @@ def render_planner():
             with col_c:
                 st.info(f"Top experience: {itinerary.selected_activities[0].name if itinerary.selected_activities else 'Tailored activities'}")
 
+            st.markdown("### AI Companion")
+            if st.session_state.get("smart_request"):
+                parsed = st.session_state.smart_request
+                st.success(
+                    f"Applied request: budget {parsed.get('budget') or 'n/a'}, destination {parsed.get('destination') or 'n/a'}, styles {', '.join(parsed.get('styles') or []) or 'n/a'}"
+                )
+
+            review_text = st.text_area("Review sentiment check", placeholder="I loved the food and beach views")
+            if st.button("Analyze review", key="analyze_review"):
+                sentiment = analyze_review_sentiment(review_text)
+                st.info(f"{sentiment['label'].title()}: {sentiment['summary']}")
+
+            mood_prompt = build_mood_board_prompt(
+                itinerary.user_prefs.destination,
+                [preference.value.title() for preference in itinerary.user_prefs.preferences],
+            )
+            st.text_area("Mood board prompt", mood_prompt, key="mood_board_prompt")
+
+            if st.button("Create share brief", key="create_share_brief"):
+                st.code(build_collaboration_summary(itinerary, st.session_state.user_name))
+
+            optimized_activities = optimize_activity_order(
+                [{"name": activity.name, "category": activity.category} for activity in itinerary.selected_activities],
+                [preference.value for preference in itinerary.user_prefs.preferences],
+            )
+            if optimized_activities:
+                st.markdown("### Optimized activity order")
+                st.write("\n".join([f"• {activity['name']}" for activity in optimized_activities]))
+
+            st.markdown("### Local guide")
+            for tip in build_local_guide(itinerary.user_prefs.destination, [preference.value for preference in itinerary.user_prefs.preferences]):
+                st.write(f"• {tip}")
+
+            st.markdown("### Booking & Payment")
+            payment_method = st.selectbox(
+                "Choose payment method",
+                ["Card", "Wallet", "Bank Transfer"],
+                index=["Card", "Wallet", "Bank Transfer"].index(st.session_state.get("payment_method", "Card")),
+                key="payment_method_selector",
+            )
+            st.session_state.payment_method = payment_method
+
+            if st.session_state.get("checkout_step") != "checkout":
+                st.info("Secure checkout is ready. Continue to enter your card details and complete the booking.")
+                if st.button("Proceed to checkout", key="book_and_pay"):
+                    st.session_state.checkout_step = "checkout"
+                    st.rerun()
+            else:
+                st.markdown("#### Secure checkout")
+                with st.form("secure_checkout_form"):
+                    card_holder = st.text_input("Name on card", placeholder="Taylor Brooks")
+                    card_number = st.text_input("Card number", placeholder="4242 4242 4242 4242")
+                    col1, col2 = st.columns(2)
+                    with col1:
+                        expiry = st.text_input("Expiry (MM/YY)", placeholder="12/30")
+                    with col2:
+                        cvv = st.text_input("CVV", type="password", max_chars=4)
+                    billing_zip = st.text_input("Billing ZIP", placeholder="10001")
+                    submitted = st.form_submit_button("Complete payment", use_container_width=True)
+
+                if submitted:
+                    cleaned_card = re.sub(r"\D", "", card_number)
+                    cleaned_cvv = re.sub(r"\D", "", cvv)
+                    if not card_holder or len(cleaned_card) < 12 or len(cleaned_cvv) < 3 or not expiry or not billing_zip:
+                        st.error("Please complete all checkout fields before submitting.")
+                    else:
+                        payment_summary = build_payment_checkout_summary(
+                            itinerary.user_prefs.destination,
+                            itinerary.total_cost,
+                            st.session_state.display_currency,
+                            payment_method,
+                        )
+                        st.session_state.payment_summary = payment_summary
+                        update_trip_booking(
+                            st.session_state.user_name,
+                            "booked",
+                            payment_method,
+                            payment_summary["booking_reference"],
+                        )
+                        st.session_state.checkout_step = "complete"
+                        st.success(payment_summary["summary"])
+
+                if st.session_state.get("checkout_step") == "complete":
+                    st.caption("Your booking is confirmed. You can continue browsing the itinerary below.")
+                elif st.button("Back to itinerary", key="back_to_itinerary"):
+                    st.session_state.checkout_step = "plan"
+                    st.rerun()
+
+            if st.session_state.get("payment_summary"):
+                st.info(st.session_state.payment_summary["summary"])
+
+            st.markdown("### Social Sharing")
+            share_message = build_social_share_message(
+                itinerary.user_prefs.destination,
+                st.session_state.departure_city,
+                st.session_state.user_name,
+            )
+            st.text_area("Share-ready message", share_message, key="share_message_text")
+            st.link_button("Share on X", f"https://twitter.com/intent/tweet?text={quote(share_message)}")
+            st.link_button("Share on WhatsApp", f"https://wa.me/?text={quote(share_message)}")
+
+            if st.session_state.user_role == "admin":
+                st.markdown("### Admin Dashboard")
+                dashboard = build_admin_dashboard_summary(load_trip_history(), load_users())
+                col_admin_1, col_admin_2, col_admin_3 = st.columns(3)
+                with col_admin_1:
+                    st.metric("Trips planned", dashboard["total_trips"])
+                with col_admin_2:
+                    st.metric("Registered users", dashboard["total_users"])
+                with col_admin_3:
+                    st.metric("Top destination", dashboard["top_destination"])
+                st.checkbox("Payments enabled", value=True, key="feature_flag_payments")
+                st.checkbox("Social sharing enabled", value=True, key="feature_flag_social")
+                st.checkbox("Admin analytics visible", value=True, key="feature_flag_admin")
+
             st.markdown("### Weather and Currency")
             travel_date = itinerary.user_prefs.start_date
             weather_summary = get_weather_snapshot(itinerary.user_prefs.destination, travel_date)
@@ -731,7 +973,15 @@ def render_planner():
                 st.info(exchange_summary)
 
             st.markdown("### Packing List")
-            packing_items = generate_packing_list(itinerary.user_prefs.destination, datetime.strptime(itinerary.user_prefs.start_date, "%Y-%m-%d"), datetime.strptime(itinerary.user_prefs.end_date, "%Y-%m-%d"), itinerary.user_prefs.travelers)
+            weather_context = get_weather_context(itinerary.user_prefs.destination, itinerary.user_prefs.start_date)
+            packing_items = generate_packing_list(
+                itinerary.user_prefs.destination,
+                datetime.strptime(itinerary.user_prefs.start_date, "%Y-%m-%d"),
+                datetime.strptime(itinerary.user_prefs.end_date, "%Y-%m-%d"),
+                itinerary.user_prefs.travelers,
+                temperature_c=weather_context.get("average_temperature_c"),
+                weather_condition=weather_context.get("condition"),
+            )
             st.write("\n".join([f"• {item}" for item in packing_items]))
 
             if FOLIUM_AVAILABLE:
